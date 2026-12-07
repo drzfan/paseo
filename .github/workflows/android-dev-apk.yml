@@ -4,6 +4,11 @@ name: Android Dev APK (local prebuild + gradle)
 #   票 02：assembleDebug —— 真机验收发现产物是 **dev client 壳**（Expo launcher 等 Metro 喂 JS，无 Metro 不可用）。
 #   票 03：改 assembleRelease —— JS 内嵌进 APK，独立可装可跑；包名仍 sh.paseo.debug（APP_VARIANT=development 不变），与正式版共存。
 #
+# paseo-0182 战役票 11（0.19.3 overlay）：本 workflow 从 prod-0.16.2 随 8 个 app 补丁一起 cherry-pick 到
+# apk/0.19.3 分支；依赖链从 bun install 换成 npm ci（上游 ci.yml 同姿势）——bun 布局在 0.19.3 上
+# 有结构性错配（portal/unistyles 不落根、expo-modules-core 嵌套），详见 Install 步骤注释。
+# IME send / Pheme 命名等 app 补丁见分支 git log（cherry-pick 带 -x 溯源）。
+#
 # 与 android-apk-release.yml 的分工（勿混）：
 #   上游 android-apk-release.yml 是 **EAS 云构建调度器**（workflow 只调 `eas build` + 传产物），
 #   不是本地构建模板——本文件不抄它、也不改它。
@@ -16,6 +21,7 @@ on:
   push:
     branches:
       - "imesend*"
+      - "apk*"
   workflow_dispatch:
 
 permissions:
@@ -44,66 +50,58 @@ jobs:
         with:
           fetch-depth: 0
 
-      # ---- JS 依赖链（全线 bun） -------------------------------------------------
-      # Node 只用于跑构建 script（build:app-deps / prebuild 的 node 侧）。
-      # 注意：**不开 setup-node 的 npm cache**，也不跑 npm ci / npm install——
-      # 装依赖唯一入口是 bun install（lockfile 只认 bun.lock）。
-      - name: Set up Node 22 (no npm cache on purpose)
+      # ---- JS 依赖链（0.19.3 起：npm ci，与上游 ci.yml 同姿势） ------------------
+      # imesend 时代（0.12.x）用 bun install：当时 bun hoist 布局与 patch 体系兼容。
+      # 0.19.3 上 bun 布局结构性错配（战役 paseo-0182 票 11 实测）：@gorhom/portal 与
+      # react-native-unistyles 根本不落 root node_modules（lock 解析有、安装无），
+      # expo-modules-core 被 bun 嵌套进 node_modules/expo/ 下（顶层空缺）→
+      # postinstall-patches 的 existsSync 过滤静默跳过 3 家 patch、expo-two-way-audio tsc 红。
+      # 上游 CI 是 npm ci + node 22（ci.yml:79 node scripts/npm-retry.mjs ci）且全绿——
+      # 布局对齐上游 = patch-package 四家全 apply + app typecheck 0 错（实测）。
+      # 本地构建同姿势（VPS 上 npm ci + build:apk:arm64），两轨同布局。
+      - name: Set up Node 22
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
 
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          # 与本机生成 bun.lock（lockfileVersion 2）的版本一致，避免 lockfile 语义漂移。
-          bun-version: "1.4.2"
+      - name: Install JS dependencies (npm ci, upstream posture)
+        env:
+          # 上游 ci.yml 同款：postinstall 里 onnxruntime 的 NuGet 下载大且 flaky，跳过。
+          ONNXRUNTIME_NODE_INSTALL: skip
+          NPM_CONFIG_AUDIT: "false"
+          NPM_CONFIG_FUND: "false"
+        run: node scripts/npm-retry.mjs ci
+        # npm ci 跑全部 postinstall：root 的 postinstall-patches.mjs（四家 patch
+        # 在 npm hoist 布局下全部命中顶层路径，registry 原包无 cache 污染家族病）、
+        # @shopify/react-native-skia 的 install-libs.js（skia 预构建）、
+        # react-native-enriched-markdown 的 tree-sitter vendor。
 
-      # 第一版**不开 bun install cache**：bun hardlink backend 下 patch-package 原地改文件
-      # 会穿透硬链污染 ~/.bun/install/cache（pitfalls-foreman 首条），缓存会把污染带回下一轮。
-      # runner 全新、cache 空 = 天然 clean，这才是 patch 能稳定 apply 的前提。
-      - name: Install JS dependencies (bun, frozen lockfile)
-        run: bun install --frozen-lockfile
-
-      # 同一条 bun 语义的第二个受害者（run 40525390893 红）：root package.json 无 trustedDependencies 白名单，
-      # @shopify/react-native-skia 的 postinstall（scripts/install-libs.js，把 react-native-skia-android 的预构建
-      # libs/* 拷进包内 libs/android/）被 bun 静默跳过 → gradle `:shopify_react-native-skia:configureCMake`
-      # 报 "Could not find libskia.a ... Skia prebuilt binaries not found"。上游走 EAS 云构建（npm 系装包，
-      # postinstall 全跑）所以上游 workflow 里没有这一步。勿删。
-      - name: Install Skia prebuilt binaries (bun skips its postinstall)
+      # npm ci 会跑 @shopify/react-native-skia 的 postinstall（install-libs.js 把
+      # react-native-skia-android 预构建 libs/* 拷进包内 libs/android/）——bun 时代需手动补，
+      # npm 姿势下已自动完成，本步降级为断言（防线前移：缺 libskia 在这里红，
+      # 而不是 3 分钟后在 gradle configureCMake 红，run 40525390893 判例保留）。
+      - name: Assert Skia prebuilt binaries (postinstall ran them)
         run: |
           set -euo pipefail
-          npx install-skia
           test -f node_modules/@shopify/react-native-skia/libs/android/arm64-v8a/libskia.a || {
-            echo "::error::libskia.a 缺失——install-skia 没拷成功，gradle 会在 configureCMake 红"
+            echo "::error::libskia.a 缺失——npm ci 的 skia postinstall 没拷成功，gradle 会在 configureCMake 红"
             exit 1
           }
 
-      # bun hoist 布局下 expo-module-scripts 只在 root node_modules，
-      # expo-two-way-audio 的 tsconfig typeRoots 是包内相对路径（npm 时代假设）→ tsc 必红。
-      # 一条 symlink 补位（零 diff 污染），见 pitfalls-foreman「expo-module-scripts-types路径假设」。
-      - name: Relink expo-module-scripts for expo-two-way-audio
-        run: |
-          set -euo pipefail
-          mkdir -p packages/expo-two-way-audio/node_modules
-          ln -sfn ../../../node_modules/expo-module-scripts \
-            packages/expo-two-way-audio/node_modules/expo-module-scripts
-          ls -l packages/expo-two-way-audio/node_modules/expo-module-scripts
+      # （已删，npm ci 姿势）bun hoist 布局下 expo-module-scripts 只在 root node_modules、
+      # expo-two-way-audio 的 tsconfig typeRoots 是包内相对路径（npm 时代假设）→ tsc 必红，
+      # 需要 symlink 补位。npm ci 布局天然满足该假设（build:app-deps 实测绿），步骤退役。
 
-      # bun 默认不跑第三方依赖的 postinstall（trustedDependencies 白名单语义），而 packages/app 显式 opt-in 了
-      # code highlight（package.json 的 "enriched-markdown".enableCodeHighlight=true）——
-      # 缺 tree-sitter 语法源码时 gradle 在 react-native-enriched-markdown/android/build.gradle:146 直接 throw
-      # （首轮 run 39409293946 的定谳："code highlighting is enabled but the tree-sitter grammars are not installed"）。
-      # 处理：显式跑它自带的 postinstall（从 registry.npmjs.org + github.com 拉语法源码），并用 .stamp 断言兜底——
-      # 缺资产在这里红，而不是 3 分钟后在 gradle 里红（定谳成本前置）。
-      # INIT_CWD 决定 consumer 配置查找入口：指仓根 → 走 workspace 成员（packages/app）→ enableMath=false，跳过 iOS RaTeX 下载。
-      - name: Vendor enriched-markdown native assets (tree-sitter grammars)
+      # npm ci 已跑 react-native-enriched-markdown 的 postinstall（app package.json 显式 opt-in
+      # code highlight："enriched-markdown".enableCodeHighlight=true）；本步降级为断言 + 体积报告
+      # （定谳成本前置：缺资产在这里红，而不是 3 分钟后在 gradle 里红，run 39409293946 判例保留）。
+      - name: Assert enriched-markdown tree-sitter assets vendored
         run: |
           set -euo pipefail
-          INIT_CWD="$PWD" node node_modules/react-native-enriched-markdown/postinstall.mjs
           vendor_dir=node_modules/react-native-enriched-markdown/cpp/highlight/vendor
           test -f "${vendor_dir}/grammars/.stamp" || {
-            echo "::error::tree-sitter 语法 .stamp 缺失——下载失败（查 registry.npmjs.org / github.com 连通性）"
+            echo "::error::tree-sitter 语法 .stamp 缺失——npm ci 的 postinstall 没拉成语法源码（查 registry.npmjs.org / github.com 连通性）"
             exit 1
           }
           du -sh "${vendor_dir}"

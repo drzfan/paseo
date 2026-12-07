@@ -9,7 +9,6 @@ import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import {
   Platform,
   View,
-  Platform,
   Text,
   useWindowDimensions,
   NativeSyntheticEvent,
