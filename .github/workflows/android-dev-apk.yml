@@ -81,11 +81,14 @@ jobs:
       # react-native-skia-android 预构建 libs/* 拷进包内 libs/android/）——bun 时代需手动补，
       # npm 姿势下已自动完成，本步降级为断言（防线前移：缺 libskia 在这里红，
       # 而不是 3 分钟后在 gradle configureCMake 红，run 40525390893 判例保留）。
+      # 注意路径：npm 布局把 skia 主包放 packages/app/node_modules（workspace 本地），
+      # 不是 bun 时代的 root node_modules——首红 run 47947425212 判例：断言路径指错层。
       - name: Assert Skia prebuilt binaries (postinstall ran them)
         run: |
           set -euo pipefail
-          test -f node_modules/@shopify/react-native-skia/libs/android/arm64-v8a/libskia.a || {
-            echo "::error::libskia.a 缺失——npm ci 的 skia postinstall 没拷成功，gradle 会在 configureCMake 红"
+          SKIA=packages/app/node_modules/@shopify/react-native-skia
+          test -f "$SKIA/libs/android/arm64-v8a/libskia.a" || {
+            echo "::error::libskia.a 缺失（$SKIA）——npm ci 的 skia postinstall 没拷成功，gradle 会在 configureCMake 红"
             exit 1
           }
 
