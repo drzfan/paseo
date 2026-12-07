@@ -122,7 +122,9 @@ jobs:
       # CI 每轮从零 prebuild；`--clean` 固定参数保证产物一致。
       - name: Expo prebuild (android, development variant)
         working-directory: packages/app
-        run: npx expo prebuild --platform android --clean --non-interactive
+        # 0.19.3 的 @expo/cli 已不认 --non-interactive（note: use $CI=1 instead）——
+        # 非交互由 env 块的 CI: "true" 保证（本地同姿势：CI=1）。
+        run: npx expo prebuild --platform android --clean
 
       - name: Assert generated android project shape
         run: |
